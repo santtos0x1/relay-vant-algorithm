@@ -1,9 +1,9 @@
+import sys
 from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
-import sys
 PARENT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PARENT_DIR))
 
@@ -79,14 +79,14 @@ def versor_ortogonal_2d(p_i: np.ndarray, p_j: np.ndarray, eps: float = 1e-6) -> 
     return np.array([-d[1] / dist, d[0] / dist])
 
 
-def segment_circle_intersects(a: np.ndarray, b: np.ndarray, center: np.ndarray, radius: float) -> bool:
+def dist_point_to_segment(a: np.ndarray, b: np.ndarray, center: np.ndarray) -> float:
     ab = b - a
     ab_sq = float(np.dot(ab, ab))
     if ab_sq < 1e-12:
-        return float(np.linalg.norm(a - center)) <= radius
+        return float(np.linalg.norm(a - center))
     t = float(np.clip(np.dot(center - a, ab) / ab_sq, 0.0, 1.0))
     closest = a + t * ab
-    return float(np.linalg.norm(closest - center)) <= radius
+    return float(np.linalg.norm(closest - center))
 
 
 def save_figure(fig: plt.Figure, stem: str) -> None:
@@ -180,17 +180,30 @@ def plot_fig1_esquema_nlos(logs: dict) -> None:
     obs_c = np.array(cfg.OBS_CENTER, dtype=float)
     obs_r = float(cfg.OBS_RADIUS)
 
-    k_snap = len(logs["t"]) // 2
-    for k in range(len(logs["t"])):
-        blocked_geom = segment_circle_intersects(logs["pos_scout_t"][k], p_base, obs_c, obs_r)
-        if blocked_geom and (not logs["direct_ok"][k]) and logs["rescued_ok"][k]:
-            k_snap = k
-            break
+    # Seleciona o instante em que o enlace direto corta mais perto do centro do obstáculo
+    candidatos = [
+        (dist_point_to_segment(logs["pos_scout_t"][k], p_base, obs_c), k)
+        for k in range(len(logs["t"]))
+        if (not logs["direct_ok"][k])
+        and logs["rescued_ok"][k]
+        and dist_point_to_segment(logs["pos_scout_t"][k], p_base, obs_c) < obs_r
+    ]
+    if candidatos:
+        k_snap = min(candidatos, key=lambda item: item[0])[1]
     else:
-        for k in range(len(logs["t"])):
-            if not logs["direct_ok"][k]:
-                k_snap = k
-                break
+        candidatos_geo = [
+            (dist_point_to_segment(logs["pos_scout_t"][k], p_base, obs_c), k)
+            for k in range(len(logs["t"]))
+            if (not logs["direct_ok"][k])
+            and dist_point_to_segment(logs["pos_scout_t"][k], p_base, obs_c) < obs_r
+        ]
+        if candidatos_geo:
+            k_snap = min(candidatos_geo, key=lambda item: item[0])[1]
+        else:
+            k_snap = next(
+                (k for k in range(len(logs["t"])) if not logs["direct_ok"][k]),
+                len(logs["t"]) // 2,
+            )
 
     p_i = logs["pos_relay_t"][k_snap]
     p_j = logs["pos_scout_t"][k_snap]
@@ -221,33 +234,84 @@ def plot_fig1_esquema_nlos(logs: dict) -> None:
             label=r"Ponte Relay $(i, j)$ Ativa")
     ax.plot([p_i[0], p_base[0]], [p_i[1], p_base[1]], "-", lw=2.0, c="limegreen", alpha=0.9)
 
-    vec_len = 60.0
-    p_plus = p_i + vec_len * u_perp
-    p_minus = p_i - vec_len * u_perp
+    pts_x = [float(p_i[0]), float(p_j[0]), float(x_tgt[0])]
+    pts_y = [float(p_i[1]), float(p_j[1]), float(x_tgt[1])]
+    s_escolhido = 0
+    proj = 0.0
 
-    ax.annotate("", xy=p_plus, xytext=p_i,
-                arrowprops=dict(arrowstyle="-|>", lw=2.0, color="darkgreen"), zorder=8)
-    ax.annotate("", xy=p_minus, xytext=p_i,
-                arrowprops=dict(arrowstyle="-|>", lw=1.4, color="dimgray", linestyle="--"), zorder=8)
-    ax.text(p_plus[0] + 8, p_plus[1] + 4,
-            r"$+\hat{\mathbf{u}}_{\perp, ij}$ ($s_{\mathrm{lat}}=+1$)",
-            fontsize=8.2, color="darkgreen", weight="bold")
-    ax.text(p_minus[0] + 8, p_minus[1] - 12,
-            r"$-\hat{\mathbf{u}}_{\perp, ij}$ ($s_{\mathrm{lat}}=-1$)",
-            fontsize=8.0, color="dimgray")
+    # Destaca em verde o sentido de u_perp alinhado com o alvo g_best real
+    if float(np.linalg.norm(u_perp)) > 0.0:
+        vec_len = 55.0
+        proj = float(np.dot(x_tgt - p_i, u_perp))
+        s_escolhido = 1 if proj >= 0.0 else -1
+        s_oposto = -s_escolhido
+
+        p_escolhido = p_i + s_escolhido * vec_len * u_perp
+        p_oposto = p_i + s_oposto * vec_len * u_perp
+
+        pts_x.extend([float(p_escolhido[0]), float(p_oposto[0])])
+        pts_y.extend([float(p_escolhido[1]), float(p_oposto[1])])
+
+        ax.annotate("", xy=p_escolhido, xytext=p_i, annotation_clip=False,
+                    arrowprops=dict(arrowstyle="-|>", lw=2.0, color="darkgreen"), zorder=8)
+        ax.annotate("", xy=p_oposto, xytext=p_i, annotation_clip=False,
+                    arrowprops=dict(arrowstyle="-|>", lw=1.4, color="dimgray", linestyle="--"), zorder=8)
+
+        if s_escolhido == 1:
+            lbl_esc = r"$+\hat{\mathbf{u}}_{\perp, ij}$" + "\n" + r"($s_{\mathrm{lat}}=+1$)"
+            lbl_opo = r"$-\hat{\mathbf{u}}_{\perp, ij}$" + "\n" + r"($s_{\mathrm{lat}}=-1$)"
+        else:
+            lbl_esc = r"$-\hat{\mathbf{u}}_{\perp, ij}$" + "\n" + r"($s_{\mathrm{lat}}=-1$)"
+            lbl_opo = r"$+\hat{\mathbf{u}}_{\perp, ij}$" + "\n" + r"($s_{\mathrm{lat}}=+1$)"
+
+        for p_end, lbl, color, weight in (
+            (p_escolhido, lbl_esc, "darkgreen", "bold"),
+            (p_oposto, lbl_opo, "dimgray", "normal"),
+        ):
+            if p_end[1] < p_i[1]:
+                # Abaixo do Relay: joga para o lado oposto ao g_best
+                if x_tgt[0] >= p_end[0]:
+                    ha, dx_off = "right", -4
+                else:
+                    ha, dx_off = "left", 4
+                va, dy_off = "top", -2
+            else:
+                # Acima do Relay: sobe para o vão livre entre a linha verde e a rota azul
+                ha, dx_off = "center", -4
+                va, dy_off = "bottom", 14
+
+            ax.annotate(
+                lbl,
+                xy=p_end,
+                xytext=(dx_off, dy_off),
+                textcoords="offset points",
+                fontsize=7.9,
+                color=color,
+                weight=weight,
+                ha=ha,
+                va=va,
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=0.5),
+                zorder=10,
+            )
+
+    print(
+        f"Corte k={k_snap} (t={logs['t'][k_snap]:.1f}s) | "
+        f"p_i={np.round(p_i, 1)} | p_j={np.round(p_j, 1)} | "
+        f"g_best={np.round(x_tgt, 1)} | proj={proj:.2f} | s_lat={s_escolhido:+d}"
+    )
 
     ax.scatter(*p_base, c="black", marker="s", s=105, zorder=7, label="Estação Base (Nó 0)")
     ax.scatter(*p_nom, facecolors="none", edgecolors="tab:green", marker="o", s=95, linewidths=1.8,
                zorder=6, label=r"Posição Nominal $\mathbf{p}_{\mathrm{nom},i}(t)$")
     ax.scatter(*p_i, c="darkgreen", marker="^", s=120, zorder=8, label=r"Relay $\mathbf{p}_i(t)$ (Nó 1)")
     ax.scatter(*p_j, c="tab:blue", marker=">", s=110, zorder=8, label=r"Batedor $\hat{\mathbf{p}}_j(t)$ (Nó 2)")
-    ax.scatter(*x_tgt, c="darkorange", marker="x", s=80, linewidths=2.0, zorder=8, label=r"Alvo PSO ($g_{\mathrm{best}}$)")
+    ax.scatter(*x_tgt, c="darkorange", marker="x", s=80, linewidths=2.0, zorder=9, label=r"Alvo PSO ($g_{\mathrm{best}}$)")
 
     ax.annotate(
         rf"$D_{{\mathrm{{safe}}}}+2\sigma_{{\mathrm{{GPS}}}}$",
         xy=(p_j[0] + r_eff * 0.7, p_j[1] - r_eff * 0.7),
-        xytext=(p_j[0] + 28, p_j[1] - 42),
-        fontsize=7.8, color="darkorange",
+        xytext=(p_j[0] + r_eff + 10, p_j[1] - r_eff),
+        fontsize=7.8, color="darkorange", va="center",
         arrowprops=dict(arrowstyle="->", color="darkorange", lw=0.9)
     )
     ax.text(
@@ -256,15 +320,17 @@ def plot_fig1_esquema_nlos(logs: dict) -> None:
         bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="gray", alpha=0.9)
     )
 
-    ax.set_xlim(*XLIM)
-    ax.set_ylim(*YLIM)
+    # Expande os eixos dinamicamente para nunca recortar g_best nem as setas
+    pad = 40.0
+    ax.set_xlim(min(XLIM[0], min(pts_x) - pad), max(XLIM[1], max(pts_x) + pad))
+    ax.set_ylim(min(YLIM[0], min(pts_y) - pad), max(YLIM[1], max(pts_y) + pad))
     ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel("Coordenada X (m)")
     ax.set_ylabel("Coordenada Y (m)")
     if SHOW_TITLES:
         ax.set_title("Esquema Geométrico 2D do Cenário e Contorno Ortogonal NLoS")
     ax.grid(True, linestyle=":", alpha=0.6)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3, frameon=True)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, frameon=True)
 
     fig.tight_layout()
     save_figure(fig, "fig1_esquema_cenario_nlos")

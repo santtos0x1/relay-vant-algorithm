@@ -1,8 +1,8 @@
+import sys
 from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-import sys
 PARENT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PARENT_DIR))
 
@@ -16,6 +16,7 @@ from pso_resolver import BlindPSOResolver
 # =============================================================================
 OUT_DIR = Path("figures")
 SHOW_TITLES = False
+SHOW_SAFETY_INSET = True  # Recorte em zoom na região de d_min em (b)
 SAVE_FORMATS = ("png", "pdf")
 DPI = 300
 
@@ -123,7 +124,10 @@ def save_figure(fig: plt.Figure, stem: str) -> None:
 
 
 def run_pso_timeseries(seed: int) -> dict:
-    rng = np.random.default_rng(seed)
+    # Fluxos independentes para manter o mesmo canal LoRa da Figura 2
+    ss = np.random.SeedSequence(seed)
+    rng_ch, rng_pso = [np.random.default_rng(s) for s in ss.spawn(2)]
+
     base = EmbeddedNode(0, cfg.POS_BASE, cfg.POS_BASE)
     relay = EmbeddedNode(1, cfg.POS_RELAY_INIT, cfg.POS_RELAY_INIT)
     scout = EmbeddedNode(2, cfg.POS_SCOUT_INIT, cfg.POS_SCOUT_INIT)
@@ -144,36 +148,36 @@ def run_pso_timeseries(seed: int) -> dict:
         t_now = k * cfg.DELTA_T
 
         for rx_node in (relay, scout):
-            ok, rssi, snr = simulate_lora_reception(base.pos, rx_node.pos, rng)
+            ok, rssi, snr = simulate_lora_reception(base.pos, rx_node.pos, rng_ch)
             if ok:
                 rx_node.on_packet_received(0, base.pos, rssi, snr, t_now)
 
-        direct_ok, rssi_sb, snr_sb = simulate_lora_reception(scout.pos, base.pos, rng)
+        direct_ok, rssi_sb, snr_sb = simulate_lora_reception(scout.pos, base.pos, rng_ch)
         if direct_ok:
             base.on_packet_received(2, scout.pos, rssi_sb, snr_sb, t_now)
 
-        ok_sr, rssi_sr, snr_sr = simulate_lora_reception(scout.pos, relay.pos, rng)
+        ok_sr, rssi_sr, snr_sr = simulate_lora_reception(scout.pos, relay.pos, rng_ch)
         if ok_sr:
             relay.on_packet_received(2, scout.pos, rssi_sr, snr_sr, t_now)
             if not direct_ok:
                 relay.relay_buffer_pos = scout.pos.copy()
 
         rescued_ok = False
-        ok_rb, rssi_rb, snr_rb = simulate_lora_reception(relay.pos, base.pos, rng)
+        ok_rb, rssi_rb, snr_rb = simulate_lora_reception(relay.pos, base.pos, rng_ch)
         if ok_rb:
             base.on_packet_received(1, relay.pos, rssi_rb, snr_rb, t_now)
             if relay.relay_buffer_pos is not None:
                 rescued_ok = True
                 base.on_packet_received(2, relay.relay_buffer_pos, rssi_rb, snr_rb, t_now)
 
-        ok_rs, rssi_rs, snr_rs = simulate_lora_reception(relay.pos, scout.pos, rng)
+        ok_rs, rssi_rs, snr_rs = simulate_lora_reception(relay.pos, scout.pos, rng_ch)
         if ok_rs:
             scout.on_packet_received(1, relay.pos, rssi_rs, snr_rs, t_now)
 
         relay.relay_buffer_pos = None
 
         active_nbs = relay.get_active_neighbors(t_now)
-        _, v_cmd = pso.step(relay.pos, relay.pos_nom, active_nbs, rng)
+        _, v_cmd = pso.step(relay.pos, relay.pos_nom, active_nbs, rng_pso)
         relay.vel = v_cmd
 
         val_sb = to_float_or_nan(rssi_sb)
@@ -250,25 +254,73 @@ def plot_fig3_serie_temporal(logs: dict) -> None:
     ax1.set_ylabel("RSSI (dBm)")
     ax1.text(0.01, 0.94, "(a)", transform=ax1.transAxes, weight="bold", va="top")
     ax1.grid(True, linestyle=":", alpha=0.6)
-    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, 1.24), ncol=3, frameon=True, fontsize=7.8)
-
-    ax2.plot(t, logs["dist_rs"], "-", lw=1.8, c="tab:blue", label=r"Distância Relay–Batedor $\|\mathbf{p}_1 - \mathbf{p}_2\|$")
-    ax2.plot(t, logs["dist_rb"], "-", lw=1.8, c="tab:green", label=r"Distância Relay–Base $\|\mathbf{p}_1 - \mathbf{p}_0\|$")
-    ax2.plot(t, logs["dist_sb"], "--", lw=1.2, c="dimgray", alpha=0.8, label=r"Distância Batedor–Base $\|\mathbf{p}_2 - \mathbf{p}_0\|$")
-    ax2.axhline(D_SAFE, color="dimgray", linestyle=":", lw=1.2,
-                label=rf"$D_{{\mathrm{{safe}}}} = {D_SAFE:.1f}\,\mathrm{{m}}$")
-    ax2.axhline(r_eff, color="crimson", linestyle="--", lw=1.2,
-                label=rf"$D_{{\mathrm{{safe}}}} + 2\sigma_{{\mathrm{{GPS}}}} = {r_eff:.1f}\,\mathrm{{m}}$")
-
-    d_min_global = float(min(np.min(logs["dist_rs"]), np.min(logs["dist_rb"])))
-    ax2.text(
-        0.99, 0.94,
-        rf"$d_{{\min,\mathrm{{Relay}}}} = {d_min_global:.1f}\,\mathrm{{m}}$",
-        transform=ax2.transAxes, ha="right", va="top", fontsize=8.3, family="monospace",
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="gray", alpha=0.9)
+    ax1.legend(
+        loc="upper center", bbox_to_anchor=(0.5, 1.19),
+        ncol=4, frameon=True, fontsize=7.1,
+        columnspacing=0.85, handletextpad=0.35, handlelength=2.0,
     )
 
-    ax2.set_ylim(bottom=0.0)
+    ax2.plot(t, logs["dist_rs"], "-", lw=1.8, c="tab:blue", zorder=4,
+             label=r"Distância Relay–Batedor $\|\mathbf{p}_1 - \mathbf{p}_2\|$")
+    ax2.plot(t, logs["dist_rb"], "-", lw=1.8, c="tab:green", zorder=4,
+             label=r"Distância Relay–Base $\|\mathbf{p}_1 - \mathbf{p}_0\|$")
+    ax2.plot(t, logs["dist_sb"], "--", lw=1.2, c="dimgray", alpha=0.8, zorder=3,
+             label=r"Distância Batedor–Base $\|\mathbf{p}_2 - \mathbf{p}_0\|$")
+    ax2.axhline(D_SAFE, color="dimgray", linestyle=":", lw=1.2, zorder=2,
+                label=rf"$D_{{\mathrm{{safe}}}} = {D_SAFE:.1f}\,\mathrm{{m}}$")
+    ax2.axhline(r_eff, color="crimson", linestyle="--", lw=1.2, zorder=2,
+                label=rf"$D_{{\mathrm{{safe}}}} + 2\sigma_{{\mathrm{{GPS}}}} = {r_eff:.1f}\,\mathrm{{m}}$")
+
+    idx_rs = int(np.argmin(logs["dist_rs"]))
+    idx_rb = int(np.argmin(logs["dist_rb"]))
+    if logs["dist_rs"][idx_rs] <= logs["dist_rb"][idx_rb]:
+        d_min_global = float(logs["dist_rs"][idx_rs])
+        t_dmin = float(t[idx_rs])
+        d_min_pair = "Relay–Batedor"
+    else:
+        d_min_global = float(logs["dist_rb"][idx_rb])
+        t_dmin = float(t[idx_rb])
+        d_min_pair = "Relay–Base"
+
+    # Margem superior para evitar que ||p2 - p0|| encoste na borda
+    max_d = float(np.max(np.concatenate([logs["dist_rs"], logs["dist_rb"], logs["dist_sb"]])))
+    ax2.set_ylim(0.0, max(720.0, max_d * 1.12))
+
+    # Caixa d_min movida para o quadrante superior esquerdo (região livre)
+    ax2.text(
+        0.06, 0.95,
+        rf"$d_{{\min,\mathrm{{Relay}}}} = {d_min_global:.1f}\,\mathrm{{m}}$ ($t = {t_dmin:.1f}\,\mathrm{{s}}$)",
+        transform=ax2.transAxes, ha="left", va="top", fontsize=8.1, family="monospace",
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="gray", alpha=0.92),
+        zorder=7,
+    )
+
+    if SHOW_SAFETY_INSET:
+        t_half = 5.0
+        t_lo = max(float(t[0]), t_dmin - t_half)
+        t_hi = min(float(t[-1]), t_lo + 2.0 * t_half)
+        t_lo = max(float(t[0]), t_hi - 2.0 * t_half)
+        y_lo = max(0.0, min(d_min_global, D_SAFE) - 6.0)
+        y_hi = max(r_eff + 18.0, d_min_global + 18.0, 48.0)
+
+        ax_ins = ax2.inset_axes([0.075, 0.46, 0.25, 0.30], zorder=6)
+        ax_ins.set_facecolor("white")
+        shade_status_spans(ax_ins, t, mask_rescue, "limegreen", 0.14, None)
+        shade_status_spans(ax_ins, t, mask_outage, "crimson", 0.18, None)
+        ax_ins.plot(t, logs["dist_rs"], "-", lw=1.5, c="tab:blue", zorder=4)
+        ax_ins.plot(t, logs["dist_rb"], "-", lw=1.5, c="tab:green", zorder=4)
+        ax_ins.plot(t, logs["dist_sb"], "--", lw=1.0, c="dimgray", alpha=0.6, zorder=3)
+        ax_ins.axhline(D_SAFE, color="dimgray", linestyle=":", lw=1.1, zorder=2)
+        ax_ins.axhline(r_eff, color="crimson", linestyle="--", lw=1.1, zorder=2)
+        ax_ins.set_xlim(t_lo, t_hi)
+        ax_ins.set_ylim(y_lo, y_hi)
+        ax_ins.tick_params(axis="both", labelsize=6.8, pad=1.5)
+        ax_ins.grid(True, linestyle=":", alpha=0.5)
+        for spine in ax_ins.spines.values():
+            spine.set_edgecolor("gray")
+            spine.set_linewidth(0.8)
+        ax2.indicate_inset_zoom(ax_ins, edgecolor="dimgray", alpha=0.75, lw=0.8)
+
     ax2.set_xlabel("Tempo (s)")
     ax2.set_ylabel("Distância (m)")
     ax2.text(0.01, 0.94, "(b)", transform=ax2.transAxes, weight="bold", va="top")
@@ -280,6 +332,17 @@ def plot_fig3_serie_temporal(logs: dict) -> None:
 
     fig.align_ylabels((ax1, ax2))
     save_figure(fig, "fig3_serie_temporal_rssi_seguranca")
+
+    mask_post = t >= 10.0
+    if np.any(mask_post):
+        d_min_post = float(min(np.min(logs["dist_rs"][mask_post]), np.min(logs["dist_rb"][mask_post])))
+        post_info = f" | d_min (t>=10s) = {d_min_post:.2f} m"
+    else:
+        post_info = ""
+    print(
+        f"d_min,Relay = {d_min_global:.2f} m ({d_min_pair}, em t = {t_dmin:.1f} s)"
+        f"{post_info} | D_SAFE = {D_SAFE:.1f} m | D_SAFE+2σ = {r_eff:.1f} m"
+    )
 
 
 def main() -> None:

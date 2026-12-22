@@ -1,8 +1,16 @@
+import sys
 from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
-import sys
+try:
+    from scipy.stats import wilcoxon
+    HAS_SCIPY = True
+except ImportError:
+    HAS_SCIPY = False
+
 PARENT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PARENT_DIR))
 
@@ -61,13 +69,16 @@ def update_scout_kinematics(scout: EmbeddedNode, wp_idx: int) -> int:
 def save_figure(fig: plt.Figure, stem: str) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for ext in SAVE_FORMATS:
-        fig.savefig(OUT_DIR / f"{stem}.{ext}", bbox_inches="tight", dpi=DPI)
+        fig.savefig(OUT_DIR / f"{stem}.{ext}", bbox_inches="tight", pad_inches=0.12, dpi=DPI)
     plt.close(fig)
     print(f"[OK] Salvo: {OUT_DIR / stem}.{{{','.join(SAVE_FORMATS)}}}")
 
 
 def run_episode_metrics(use_pso: bool, seed: int) -> dict:
-    rng = np.random.default_rng(seed)
+    # Fluxos independentes para garantir exatamente o mesmo canal LoRa em ambos os métodos
+    ss = np.random.SeedSequence(seed)
+    rng_ch, rng_pso = [np.random.default_rng(s) for s in ss.spawn(2)]
+
     base = EmbeddedNode(0, cfg.POS_BASE, cfg.POS_BASE)
     relay = EmbeddedNode(1, cfg.POS_RELAY_INIT, cfg.POS_RELAY_INIT)
     scout = EmbeddedNode(2, cfg.POS_SCOUT_INIT, cfg.POS_SCOUT_INIT)
@@ -89,24 +100,24 @@ def run_episode_metrics(use_pso: bool, seed: int) -> dict:
         t_now = k * cfg.DELTA_T
 
         for rx_node in (relay, scout):
-            ok, rssi, snr = simulate_lora_reception(base.pos, rx_node.pos, rng)
+            ok, rssi, snr = simulate_lora_reception(base.pos, rx_node.pos, rng_ch)
             if ok:
                 rx_node.on_packet_received(0, base.pos, rssi, snr, t_now)
 
         n_scout_generated += 1
-        direct_ok, rssi_sb, snr_sb = simulate_lora_reception(scout.pos, base.pos, rng)
+        direct_ok, rssi_sb, snr_sb = simulate_lora_reception(scout.pos, base.pos, rng_ch)
         if direct_ok:
             n_scout_direct += 1
             base.on_packet_received(2, scout.pos, rssi_sb, snr_sb, t_now)
 
-        ok_sr, rssi_sr, snr_sr = simulate_lora_reception(scout.pos, relay.pos, rng)
+        ok_sr, rssi_sr, snr_sr = simulate_lora_reception(scout.pos, relay.pos, rng_ch)
         if ok_sr:
             relay.on_packet_received(2, scout.pos, rssi_sr, snr_sr, t_now)
             if not direct_ok:
                 relay.relay_buffer_pos = scout.pos.copy()
 
         rescued_ok = False
-        ok_rb, rssi_rb, snr_rb = simulate_lora_reception(relay.pos, base.pos, rng)
+        ok_rb, rssi_rb, snr_rb = simulate_lora_reception(relay.pos, base.pos, rng_ch)
         if ok_rb:
             base.on_packet_received(1, relay.pos, rssi_rb, snr_rb, t_now)
             if relay.relay_buffer_pos is not None:
@@ -114,7 +125,7 @@ def run_episode_metrics(use_pso: bool, seed: int) -> dict:
                 rescued_ok = True
                 base.on_packet_received(2, relay.relay_buffer_pos, rssi_rb, snr_rb, t_now)
 
-        ok_rs, rssi_rs, snr_rs = simulate_lora_reception(relay.pos, scout.pos, rng)
+        ok_rs, rssi_rs, snr_rs = simulate_lora_reception(relay.pos, scout.pos, rng_ch)
         if ok_rs:
             scout.on_packet_received(1, relay.pos, rssi_rs, snr_rs, t_now)
 
@@ -125,7 +136,7 @@ def run_episode_metrics(use_pso: bool, seed: int) -> dict:
 
         if use_pso:
             active_nbs = relay.get_active_neighbors(t_now)
-            _, v_cmd = pso.step(relay.pos, relay.pos_nom, active_nbs, rng)
+            _, v_cmd = pso.step(relay.pos, relay.pos_nom, active_nbs, rng_pso)
             relay.vel = v_cmd
         else:
             relay.vel = np.zeros(2)
@@ -143,18 +154,35 @@ def run_episode_metrics(use_pso: bool, seed: int) -> dict:
     }
 
 
+def format_wilcoxon_p(vb: np.ndarray, vp: np.ndarray) -> str:
+    diff = vp - vb
+    if np.allclose(diff, 0.0):
+        return "— (idêntico)"
+    if not HAS_SCIPY:
+        return "scipy ausente"
+    _, p_val = wilcoxon(vp, vb, zero_method="wilcox")
+    return f"{p_val:.2e}" if p_val < 1e-3 else f"{p_val:.4f}"
+
+
 def plot_fig4_monte_carlo(mc_base: list[dict], mc_pso: list[dict]) -> None:
     metrics = [
-        ("pdr_direto", "(a) PDR Direto (%)", "Taxa de entrega (%)"),
-        ("pdr_e2e", "(b) PDR Fim-a-Fim / E2E (%)", "Taxa de entrega (%)"),
-        ("t_outage", "(c) Tempo de Outage (s)", "Duração (s)"),
-        ("d_relay", "(d) Deslocamento do Relay (m)", "Distância total (m)"),
+        ("pdr_direto", "(a) PDR Direto", "Taxa de entrega (%)", "%"),
+        ("pdr_e2e", "(b) PDR Fim-a-Fim / E2E", "Taxa de entrega (%)", "%"),
+        ("t_outage", "(c) Tempo de Outage", "Duração (s)", "s"),
+        ("d_relay", "(d) Deslocamento do Relay", "Distância total (m)", "m"),
     ]
 
-    fig, axes = plt.subplots(2, 2, figsize=(9.2, 6.4))
+    # Limite Y compartilhado entre (a) e (b) para facilitar a comparação lado a lado
+    pdr_vals = np.array([
+        r[k] for r in (mc_base + mc_pso) for k in ("pdr_direto", "pdr_e2e")
+    ], dtype=float)
+    pdr_low = max(0.0, float(np.floor((pdr_vals.min() - 5.0) / 5.0) * 5.0))
+    pdr_ylim = (pdr_low, 102.0)
+
+    fig, axes = plt.subplots(2, 2, figsize=(9.2, 6.8))
     rng_jitter = np.random.default_rng(0)
 
-    for ax, (key, subtitle, ylabel) in zip(axes.flat, metrics):
+    for ax, (key, subtitle, ylabel, _) in zip(axes.flat, metrics):
         vals_b = np.array([r[key] for r in mc_base], dtype=float)
         vals_p = np.array([r[key] for r in mc_pso], dtype=float)
 
@@ -180,6 +208,7 @@ def plot_fig4_monte_carlo(mc_base: list[dict], mc_pso: list[dict]) -> None:
             jitter = rng_jitter.uniform(-0.08, 0.08, size=len(vals))
             ax.scatter(pos + jitter, vals, s=14, c=ec, alpha=0.42, zorder=4)
 
+        ax.set_xlim(0.55, 2.45)
         ax.set_xticks([1, 2])
         ax.set_xticklabels(["Baseline\n(sem PSO)", "PSO\nEmbarcado"])
         ax.set_ylabel(ylabel)
@@ -187,25 +216,70 @@ def plot_fig4_monte_carlo(mc_base: list[dict], mc_pso: list[dict]) -> None:
         ax.grid(True, axis="y", linestyle=":", alpha=0.6)
 
         if key in ("pdr_direto", "pdr_e2e"):
-            low = max(0.0, float(min(vals_b.min(), vals_p.min())) - 5.0)
-            ax.set_ylim(low, 102.0)
+            ax.set_ylim(*pdr_ylim)
+        elif key == "t_outage":
+            max_out = max(float(vals_b.max()), float(vals_p.max()))
+            ax.set_ylim(0.0, max(1.0, max_out * 1.08))
+        elif key == "d_relay":
+            max_d = max(float(vals_b.max()), float(vals_p.max()))
+            pad_low = max(10.0, 0.04 * max_d)
+            ax.set_ylim(-pad_low, max(1.0, max_d * 1.08))
+
+    n_seeds = len(mc_pso)
+    legend_handles = [
+        Line2D([0], [0], color="black", lw=1.6, label="Mediana"),
+        Line2D([0], [0], marker="D", color="none", markerfacecolor="white",
+               markeredgecolor="black", markersize=5.5, label="Média"),
+        Patch(facecolor="#d8d8d8", edgecolor="dimgray", linewidth=1.2,
+              label="IIQ (Q1–Q3); bigodes 1,5×IIQ"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor="dimgray",
+               alpha=0.55, markersize=4.5, label=f"Execuções (N = {n_seeds})"),
+    ]
+    fig.legend(
+        handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 0.008),
+        ncol=4, frameon=True, fontsize=8.0, columnspacing=1.2, handletextpad=0.5,
+    )
 
     if SHOW_TITLES:
-        fig.suptitle(f"Avaliação Estatística de Monte Carlo ({len(mc_pso)} sementes independentes)")
+        fig.suptitle(f"Avaliação Estatística de Monte Carlo ({n_seeds} sementes independentes)")
 
-    fig.tight_layout()
+    fig.tight_layout(rect=(0.0, 0.06, 1.0, 0.96 if SHOW_TITLES else 1.0))
     save_figure(fig, "fig4_montecarlo_boxplots")
 
-    print("\n" + "=" * 76)
-    print(f"RESUMO MONTE CARLO ({len(mc_pso)} SEMENTES: {cfg.SEED} .. {cfg.SEED + len(mc_pso) - 1})")
-    print("=" * 76)
-    print(f"{'MÉTRICA':<28} | {'BASELINE (média ± dp)':<21} | {'PSO (média ± dp)':<21}")
-    print("-" * 76)
-    for key, label, _ in metrics:
+    # Resumo estatístico e verificação de pareamento do canal
+    max_diff_dir = float(np.max(np.abs(
+        np.array([r["pdr_direto"] for r in mc_base]) - np.array([r["pdr_direto"] for r in mc_pso])
+    )))
+
+    print("\n" + "=" * 86)
+    print(f"RESUMO MONTE CARLO ({n_seeds} SEMENTES: {cfg.SEED} .. {int(cfg.SEED) + n_seeds - 1})")
+    print(f"Checagem de pareamento (max |ΔPDR Direto|): {max_diff_dir:.4f} p.p.")
+    print("=" * 86)
+    print(f"{'MÉTRICA':<28} | {'BASELINE (média ± dp)':<21} | {'PSO (média ± dp)':<21} | {'WILCOXON p'}")
+    print("-" * 86)
+    for key, label, _, unit in metrics:
         vb = np.array([r[key] for r in mc_base], dtype=float)
         vp = np.array([r[key] for r in mc_pso], dtype=float)
-        print(f"{label:<28} | {vb.mean():>7.2f} ± {vb.std(ddof=1):<10.2f} | {vp.mean():>7.2f} ± {vp.std(ddof=1):<10.2f}")
-    print("=" * 76)
+        p_str = format_wilcoxon_p(vb, vp)
+        print(
+            f"{label + ' (' + unit + ')':<28} | "
+            f"{vb.mean():>7.2f} ± {vb.std(ddof=1):<11.2f} | "
+            f"{vp.mean():>7.2f} ± {vp.std(ddof=1):<11.2f} | {p_str}"
+        )
+    print("-" * 86)
+    print(f"{'MÉTRICA':<28} | {'BASELINE med [Q1; Q3]':<25} | {'PSO med [Q1; Q3]'}")
+    print("-" * 86)
+    for key, label, _, unit in metrics:
+        vb = np.array([r[key] for r in mc_base], dtype=float)
+        vp = np.array([r[key] for r in mc_pso], dtype=float)
+        q1b, medb, q3b = np.percentile(vb, [25, 50, 75])
+        q1p, medp, q3p = np.percentile(vp, [25, 50, 75])
+        print(
+            f"{label + ' (' + unit + ')':<28} | "
+            f"{medb:>6.2f} [{q1b:>6.2f}; {q3b:>6.2f}]   | "
+            f"{medp:>6.2f} [{q1p:>6.2f}; {q3p:>6.2f}]"
+        )
+    print("=" * 86)
 
 
 def main() -> None:

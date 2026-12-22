@@ -1,9 +1,9 @@
+import sys
 from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
-import sys
 PARENT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PARENT_DIR))
 
@@ -21,6 +21,7 @@ SAVE_FORMATS = ("png", "pdf")
 DPI = 300
 XLIM = (50, 840)
 YLIM = (290, 660)
+MARKER_STEP = 3  # Subamostragem visual dos marcadores de resgate/outage (1 = todos)
 
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
@@ -69,7 +70,10 @@ def save_figure(fig: plt.Figure, stem: str) -> None:
 
 
 def run_episode_traj(use_pso: bool, seed: int) -> dict:
-    rng = np.random.default_rng(seed)
+    # Fluxos independentes para que o PSO não altere o sombreamento do canal LoRa
+    ss = np.random.SeedSequence(seed)
+    rng_ch, rng_pso = [np.random.default_rng(s) for s in ss.spawn(2)]
+
     base = EmbeddedNode(0, cfg.POS_BASE, cfg.POS_BASE)
     relay = EmbeddedNode(1, cfg.POS_RELAY_INIT, cfg.POS_RELAY_INIT)
     scout = EmbeddedNode(2, cfg.POS_SCOUT_INIT, cfg.POS_SCOUT_INIT)
@@ -96,24 +100,24 @@ def run_episode_traj(use_pso: bool, seed: int) -> dict:
         t_now = k * cfg.DELTA_T
 
         for rx_node in (relay, scout):
-            ok, rssi, snr = simulate_lora_reception(base.pos, rx_node.pos, rng)
+            ok, rssi, snr = simulate_lora_reception(base.pos, rx_node.pos, rng_ch)
             if ok:
                 rx_node.on_packet_received(0, base.pos, rssi, snr, t_now)
 
         n_scout_generated += 1
-        direct_ok, rssi_sb, snr_sb = simulate_lora_reception(scout.pos, base.pos, rng)
+        direct_ok, rssi_sb, snr_sb = simulate_lora_reception(scout.pos, base.pos, rng_ch)
         if direct_ok:
             n_scout_direct += 1
             base.on_packet_received(2, scout.pos, rssi_sb, snr_sb, t_now)
 
-        ok_sr, rssi_sr, snr_sr = simulate_lora_reception(scout.pos, relay.pos, rng)
+        ok_sr, rssi_sr, snr_sr = simulate_lora_reception(scout.pos, relay.pos, rng_ch)
         if ok_sr:
             relay.on_packet_received(2, scout.pos, rssi_sr, snr_sr, t_now)
             if not direct_ok:
                 relay.relay_buffer_pos = scout.pos.copy()
 
         rescued_ok = False
-        ok_rb, rssi_rb, snr_rb = simulate_lora_reception(relay.pos, base.pos, rng)
+        ok_rb, rssi_rb, snr_rb = simulate_lora_reception(relay.pos, base.pos, rng_ch)
         if ok_rb:
             base.on_packet_received(1, relay.pos, rssi_rb, snr_rb, t_now)
             if relay.relay_buffer_pos is not None:
@@ -121,7 +125,7 @@ def run_episode_traj(use_pso: bool, seed: int) -> dict:
                 rescued_ok = True
                 base.on_packet_received(2, relay.relay_buffer_pos, rssi_rb, snr_rb, t_now)
 
-        ok_rs, rssi_rs, snr_rs = simulate_lora_reception(relay.pos, scout.pos, rng)
+        ok_rs, rssi_rs, snr_rs = simulate_lora_reception(relay.pos, scout.pos, rng_ch)
         if ok_rs:
             scout.on_packet_received(1, relay.pos, rssi_rs, snr_rs, t_now)
 
@@ -133,7 +137,7 @@ def run_episode_traj(use_pso: bool, seed: int) -> dict:
         x_target = relay.pos.copy()
         if use_pso:
             active_nbs = relay.get_active_neighbors(t_now)
-            x_target, v_cmd = pso.step(relay.pos, relay.pos_nom, active_nbs, rng)
+            x_target, v_cmd = pso.step(relay.pos, relay.pos_nom, active_nbs, rng_pso)
             relay.vel = v_cmd
         else:
             relay.vel = np.zeros(2)
@@ -168,72 +172,99 @@ def run_episode_traj(use_pso: bool, seed: int) -> dict:
 
 def plot_fig2_trajetoria_comparativa(res_base: dict, res_pso: dict) -> None:
     delta_d_extra = res_pso["d_relay"] - res_base["d_relay"]
+    obs_c = np.array(cfg.OBS_CENTER, dtype=float)
+    obs_r = float(cfg.OBS_RADIUS)
 
     fig, ax = plt.subplots(figsize=(9.5, 5.4))
 
     ax.add_patch(patches.Circle(
-        cfg.OBS_CENTER, cfg.OBS_RADIUS,
+        obs_c, obs_r,
         linewidth=1.5, edgecolor="crimson", facecolor="salmon", alpha=0.35,
         label="Zona de Atenuação (Desconhecida pelo Relay)"
     ))
 
     ax.plot(res_pso["traj_scout"][:, 0], res_pso["traj_scout"][:, 1], "--", lw=1.6,
-            c="tab:blue", alpha=0.85, label="Trajetória Batedor (Nó 2)")
+            c="tab:blue", alpha=0.85, zorder=3, label="Trajetória Batedor (Nó 2)")
     ax.plot(res_base["traj_relay"][:, 0], res_base["traj_relay"][:, 1], "-", lw=1.6,
-            c="dimgray", alpha=0.85)
-    ax.scatter(*res_base["traj_relay"][0], c="dimgray", marker="o", s=85, zorder=6,
+            c="dimgray", alpha=0.85, zorder=3)
+    ax.scatter(*res_base["traj_relay"][0], c="dimgray", marker="o", s=85, zorder=7,
                label="Relay Baseline (sem PSO, estático)")
-    ax.plot(res_pso["traj_relay"][:, 0], res_pso["traj_relay"][:, 1], "-", lw=2.3,
-            c="tab:green", label="Trajetória Relay PSO (Nó 1)")
+    ax.plot(res_pso["traj_relay"][:, 0], res_pso["traj_relay"][:, 1], "-", lw=2.2,
+            c="tab:green", zorder=4, label="Trajetória Relay PSO (Nó 1)")
 
-    mask_rescue = (~res_pso["direct_ok"]) & res_pso["rescued_ok"]
-    mask_outage = (~res_pso["direct_ok"]) & (~res_pso["rescued_ok"])
-    if np.any(mask_rescue):
+    # Subamostragem preservando o primeiro evento de cada categoria
+    idx_rescue = np.flatnonzero((~res_pso["direct_ok"]) & res_pso["rescued_ok"])[::MARKER_STEP]
+    idx_outage = np.flatnonzero((~res_pso["direct_ok"]) & (~res_pso["rescued_ok"]))[::MARKER_STEP]
+    if idx_rescue.size > 0:
         ax.scatter(
-            res_pso["pos_scout_t"][mask_rescue, 0], res_pso["pos_scout_t"][mask_rescue, 1],
-            facecolors="none", edgecolors="limegreen", marker="o", s=38, linewidths=1.3,
-            zorder=5, label="Pacote Resgatado pelo Relay"
+            res_pso["pos_scout_t"][idx_rescue, 0], res_pso["pos_scout_t"][idx_rescue, 1],
+            facecolors="none", edgecolors="limegreen", marker="o", s=20, linewidths=1.0,
+            alpha=0.75, zorder=5, label="Pacote Resgatado pelo Relay"
         )
-    if np.any(mask_outage):
+    if idx_outage.size > 0:
         ax.scatter(
-            res_pso["pos_scout_t"][mask_outage, 0], res_pso["pos_scout_t"][mask_outage, 1],
-            c="crimson", marker="x", s=28, linewidths=1.1,
-            zorder=5, label="Outage (sem enlace)"
+            res_pso["pos_scout_t"][idx_outage, 0], res_pso["pos_scout_t"][idx_outage, 1],
+            c="crimson", marker="x", s=18, linewidths=1.0,
+            alpha=0.85, zorder=5, label="Outage (sem enlace)"
         )
 
-    ax.scatter(*res_pso["base"], c="black", marker="s", s=100, zorder=7, label="Estação Base (Nó 0)")
-    ax.scatter(*res_pso["traj_scout"][-1], c="tab:blue", marker=">", s=95, zorder=7)
-    ax.scatter(*res_pso["traj_relay"][-1], c="darkgreen", marker="^", s=110, zorder=7,
+    ax.scatter(*res_pso["base"], c="black", marker="s", s=100, zorder=8,
+               label="Estação Base (Nó 0)")
+    ax.scatter(*res_pso["traj_scout"][-1], c="tab:blue", marker=">", s=95, zorder=8,
+               label="Posição Final Batedor")
+    ax.scatter(*res_pso["traj_relay"][-1], c="darkgreen", marker="^", s=110, zorder=8,
                label="Posição Final Relay PSO")
-    ax.scatter(*res_pso["target_t"][-1], c="darkorange", marker="x", s=75, linewidths=2.0, zorder=7,
-               label="Alvo Final PSO (g_best)")
+    ax.scatter(*res_pso["target_t"][-1], c="darkorange", marker="x", s=80, linewidths=2.0,
+               zorder=9, label=r"Alvo Final PSO ($g_{\mathrm{best}}$)")
 
     hud = (
-        f"Seed: {cfg.SEED} | T_sim: {cfg.T_SIM:.0f}s\n"
+        f"Seed: {cfg.SEED} | T_sim: {cfg.T_SIM:.0f} s\n"
         f"{'':<12} {'Base':>7} {'PSO':>7}\n"
         f"PDR Direto : {res_base['pdr_direto']:6.1f}% {res_pso['pdr_direto']:6.1f}%\n"
         f"PDR E2E    : {res_base['pdr_e2e']:6.1f}% {res_pso['pdr_e2e']:6.1f}%\n"
-        f"Outage (s) : {res_base['t_outage']:6.1f}  {res_pso['t_outage']:6.1f}\n"
+        f"Outage (s) : {res_base['t_outage']:7.1f} {res_pso['t_outage']:7.1f}\n"
         f"ΔD_extra   : {delta_d_extra:6.1f} m"
     )
     ax.text(
         0.02, 0.97, hud, transform=ax.transAxes, verticalalignment="top",
         fontsize=8.2, family="monospace",
-        bbox=dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="gray", alpha=0.92)
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="gray", alpha=0.92),
+        zorder=10,
     )
 
-    ax.set_xlim(*XLIM)
-    ax.set_ylim(*YLIM)
+    # Expande os eixos dinamicamente para exibir toda a trajetória e os alvos finais
+    all_x = np.concatenate([
+        res_pso["traj_relay"][:, 0],
+        res_pso["traj_scout"][:, 0],
+        res_base["traj_relay"][:, 0],
+        [float(res_pso["base"][0]), float(res_pso["target_t"][-1, 0]), obs_c[0] - obs_r, obs_c[0] + obs_r],
+    ])
+    all_y = np.concatenate([
+        res_pso["traj_relay"][:, 1],
+        res_pso["traj_scout"][:, 1],
+        res_base["traj_relay"][:, 1],
+        [float(res_pso["base"][1]), float(res_pso["target_t"][-1, 1]), obs_c[1] - obs_r, obs_c[1] + obs_r],
+    ])
+    pad = 40.0
+    ax.set_xlim(min(XLIM[0], float(np.min(all_x)) - pad), max(XLIM[1], float(np.max(all_x)) + pad))
+    ax.set_ylim(min(YLIM[0], float(np.min(all_y)) - pad), max(YLIM[1], float(np.max(all_y)) + pad))
+
     ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel("Coordenada X (m)")
     ax.set_ylabel("Coordenada Y (m)")
     if SHOW_TITLES:
         ax.set_title("Trajetória Comparativa — Baseline (sem PSO) vs. PSO Embarcado")
     ax.grid(True, linestyle=":", alpha=0.6)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=3, frameon=True)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, frameon=True)
 
     fig.tight_layout()
     save_figure(fig, "fig2_trajetoria_comparativa")
+
+    print(
+        f"PDR Direto -> Base: {res_base['pdr_direto']:.2f}% | PSO: {res_pso['pdr_direto']:.2f}% | "
+        f"Relay final: {np.round(res_pso['traj_relay'][-1], 1)} | "
+        f"g_best final: {np.round(res_pso['target_t'][-1], 1)} | ΔD_extra: {delta_d_extra:.1f} m"
+    )
 
 
 def main() -> None:
