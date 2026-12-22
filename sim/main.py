@@ -1,3 +1,4 @@
+from time import sleep
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
@@ -7,9 +8,8 @@ from channel import simulate_lora_reception
 from lora_network import EmbeddedNode
 from pso_resolver import BlindPSOResolver
 
-
+# Equação de movimentação do drone batedor
 def update_scout_kinematics(scout: EmbeddedNode, wp_idx: int) -> int:
-    """Move o Batedor ao longo dos waypoints de contorno da zona de atenuação."""
     if wp_idx >= len(cfg.SCOUT_WAYPOINTS):
         scout.vel = np.zeros(2)
         return wp_idx
@@ -39,6 +39,7 @@ def run_episode(use_pso: bool, seed: int, realtime: bool = False) -> dict:
     """Executa a simulação com LoRa P2P periódico (opcionalmente com renderização ao vivo)."""
     rng = np.random.default_rng(seed)
 
+    # Determina os nós do simulador
     base = EmbeddedNode(0, cfg.POS_BASE, cfg.POS_BASE)
     relay = EmbeddedNode(1, cfg.POS_RELAY_INIT, cfg.POS_RELAY_INIT)
     scout = EmbeddedNode(2, cfg.POS_SCOUT_INIT, cfg.POS_SCOUT_INIT)
@@ -62,10 +63,10 @@ def run_episode(use_pso: bool, seed: int, realtime: bool = False) -> dict:
     if realtime:
         plt.ion()
         fig, ax = plt.subplots(figsize=(10, 6))
-        xmin, ymin, xmax, ymax = cfg.OBS_RECT
         ax.add_patch(
-            patches.Rectangle(
-                (xmin, ymin), xmax - xmin, ymax - ymin,
+            patches.Circle(
+                cfg.OBS_CENTER,
+                cfg.OBS_RADIUS,
                 linewidth=1.5, edgecolor="crimson", facecolor="salmon", alpha=0.35,
                 label="Zona de Atenuação (Desconhecida pelo Relay)"
             )
@@ -93,6 +94,7 @@ def run_episode(use_pso: bool, seed: int, realtime: bool = False) -> dict:
 
         ax.set_xlim(50, 840)
         ax.set_ylim(290, 660)
+        ax.set_aspect("equal", adjustable="datalim")
         ax.set_xlabel("Coordenada X (m)")
         ax.set_ylabel("Coordenada Y (m)")
         ax.set_title("Simulação em Tempo Real — Contorno do Batedor e Resgate pelo Relay PSO")

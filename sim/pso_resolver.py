@@ -45,9 +45,7 @@ class BlindPSOResolver:
             # 4.2 Contorno lateral direcional reativo C_NLoS
             if is_nlos:
                 u_perp = (
-                    np.array([-vec_ij[1], vec_ij[0]]) / norm_ij
-                    if norm_ij > 1e-6
-                    else np.array([0.0, 1.0])
+                    np.array([-vec_ij[1], vec_ij[0]]) / norm_ij if norm_ij > 1e-6 else np.array([0.0, 1.0])
                 )
                 if j not in self.lat_signs:
                     if float(np.linalg.norm(vel_j)) > 0.5:
@@ -81,6 +79,7 @@ class BlindPSOResolver:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Executa um ciclo do PSO amortecido e calcula o comando v_i(t) para a controladora."""
         if not active_neighbors:
+            # Se não tiver vizinhos, ele fica parado.
             x_target = self.x_target_prev.copy()
         else:
             P, M = cfg.PSO_PARTICLES, cfg.PSO_ITERS
