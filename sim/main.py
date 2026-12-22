@@ -203,7 +203,7 @@ def run_episode(use_pso: bool, seed: int, realtime: bool = False) -> dict:
                 f"Outage:        {outage_now:6.2f}s\n"
                 f"Dist. Relay:   {d_relay:6.1f}m"
             )
-            plt.pause(0.015)
+            plt.pause(0.01)
 
     pdr_direto = (n_scout_direct / max(n_scout_generated, 1)) * 100.0
     pdr_e2e = ((n_scout_direct + n_scout_rescued) / max(n_scout_generated, 1)) * 100.0
